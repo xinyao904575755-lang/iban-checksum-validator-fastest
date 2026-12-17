@@ -111,11 +111,11 @@ while (i < n) {
   if (!bad) {
     // The first four characters move to the end: apply their saved values.
     r = w0 === 2 ? r * 100 + v0 : r * 10 + v0;
-    if (r >= 1e12) r %= 97;
+    r %= 97; // unconditional: only now is r < 97 guaranteed, so the next
+    // three steps stay far below 1e12 (at most 9735, 973535, 97353535)
+    // and need no check of their own.
     r = w1 === 2 ? r * 100 + v1 : r * 10 + v1;
-    if (r >= 1e12) r %= 97;
     r = w2 === 2 ? r * 100 + v2 : r * 10 + v2;
-    if (r >= 1e12) r %= 97;
     r = w3 === 2 ? r * 100 + v3 : r * 10 + v3;
     r %= 97;
     if (r !== 1) bad = 1;

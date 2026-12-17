@@ -1,65 +1,157 @@
-// Optimized: lookup tables + direct Buffer output, no per-line strings.
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
-const KIND = new Uint8Array(256); // 0 space, 1 digit, 2 letter, 3 other
-const VAL = new Uint8Array(256);  // digit 0-9, letter 10-35
-const UP = new Uint8Array(256);   // uppercased byte
-for (let c = 0; c < 256; c++) {
-  UP[c] = c;
-  if (c === 32) KIND[c] = 0;
-  else if (c >= 48 && c <= 57) { KIND[c] = 1; VAL[c] = c - 48; }
-  else if (c >= 65 && c <= 90) { KIND[c] = 2; VAL[c] = c - 55; }
-  else if (c >= 97 && c <= 122) { KIND[c] = 2; VAL[c] = c - 87; UP[c] = c - 32; }
-  else KIND[c] = 3;
+// Fastest Bulk IBAN Checksum Validator in Node.
+//
+// Reads the single input file from $MAKEFUN_INPUT_DIR (or /input),
+// validates one IBAN per line with the ISO 13616 mod-97 check, and writes
+// "<CC> VALID" or "<CC> INVALID" per line to $MAKEFUN_OUTPUT_DIR
+// (or /output).
+//
+// One pass over the input bytes: spaces are skipped and a-z is upper-cased
+// as each byte is seen, the mod-97 remainder is carried in a plain Number
+// and reduced only when it grows past 1e12, so there is no BigInt and no
+// per-line string is ever built. Answers are written straight into a
+// pre-sized output buffer. A line that already fails (bad character, wrong
+// length, bad country code) stops being scanned as soon as its answer is
+// settled.
+
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+
+const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+
+const files = readdirSync(inDir, { withFileTypes: true });
+let inName = "";
+for (const f of files) {
+  if (f.isFile() && f.name.endsWith(".in")) { inName = f.name; break; }
 }
-const POW10 = [1,10,3,30,9,90,27,76,81]; // 10^d mod 97 for d=0..8
-const inPath = process.argv[2], outPath = process.argv[3];
-let inF = inPath, outF = outPath;
-if (!inF) {
-  const f = readdirSync('/input');
-  inF = '/input/' + f[0];
-  outF = '/output/' + f[0].replace(/\.in$/, '.out');
-}
-const data = readFileSync(inF);
-let out = Buffer.allocUnsafe(data.length + 1024);
-let op = 0;
-function ensure(n) {
-  if (op + n > out.length) {
-    const nb = Buffer.allocUnsafe(out.length * 2 + n);
-    out.copy(nb, 0, 0, op); out = nb;
+if (!inName) {
+  for (const f of files) {
+    if (f.isFile()) { inName = f.name; break; }
   }
 }
-let i = 0; const N = data.length;
-while (i < N) {
-  let j = data.indexOf(10, i); if (j < 0) j = N;
-  let c0 = 0, c1 = 0, c2 = 0, c3 = 0, n = 0, bad = 0, rs = 0, rf = 0, df = 0;
-  for (let k = i; k < j; k++) {
-    const b = data[k];
-    const t = KIND[b];
-    if (t === 0) continue;
-    const p = n++;
-    const u = UP[b];
-    if (p === 0) c0 = u; else if (p === 1) c1 = u; else if (p === 2) c2 = u; else if (p === 3) c3 = u;
-    if (t === 3) { bad = 1; continue; }
-    const v = VAL[b];
-    if (p < 4) {
-      if (t === 1) { rf = rf * 10 + v; df += 1; }
-      else { rf = rf * 100 + v; df += 2; }
-      if (rf >= 1e7) rf %= 97;
+const outName = inName.endsWith(".in") ? inName.slice(0, -3) + ".out" : inName + ".out";
+
+const buf = readFileSync(inDir + "/" + inName);
+const n = buf.length;
+
+// A leading UTF-8 byte-order mark is not judged; skip it if present.
+let start = 0;
+if (n >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) start = 3;
+
+// Count lines so the output buffer can be sized exactly (at most 11 bytes
+// per answer line). A trailing LF starts no further line.
+let lines = 0;
+let p = start;
+while (true) {
+  const nl = buf.indexOf(10, p);
+  if (nl === -1) break;
+  lines++;
+  p = nl + 1;
+}
+if (p < n) lines++;
+
+const out = Buffer.allocUnsafe(lines * 11);
+let o = 0;
+let i = start;
+
+while (i < n) {
+  let e = buf.indexOf(10, i);
+  if (e === -1) e = n;
+
+  let len = 0;        // characters left after spaces are stripped
+  let bad = 0;        // pattern or length failure
+  let c0 = 0, c1 = 0; // first two characters, upper-cased
+  // Numeric values of the first four characters (they move to the end for
+  // the mod-97 check): v is 0-9 for a digit, 10-35 for a letter; w is the
+  // width in digits, 1 or 2.
+  let v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+  let w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+  let r = 0; // running remainder
+
+  for (let j = i; j < e; j++) {
+    let b = buf[j];
+    if (b === 32 || b === 13) continue; // space (and CR) stripped
+    if (b >= 97 && b <= 122) b -= 32;   // a-z -> A-Z
+    const k = len;
+    if (k === 0) c0 = b;
+    else if (k === 1) c1 = b;
+    if (b >= 48 && b <= 57) {
+      if (k < 2) bad = 1; // the country code must be letters
+      const d = b - 48;
+      if (k < 4) {
+        if (k === 0) { v0 = d; w0 = 1; }
+        else if (k === 1) { v1 = d; w1 = 1; }
+        else if (k === 2) { v2 = d; w2 = 1; }
+        else { v3 = d; w3 = 1; }
+      } else {
+        r = r * 10 + d;
+        if (r >= 1e12) r %= 97;
+      }
+    } else if (b >= 65 && b <= 90) {
+      if (k === 2 || k === 3) bad = 1; // check digits must be digits
+      const v = b - 55; // A = 10 ... Z = 35
+      if (k < 4) {
+        if (k === 0) { v0 = v; w0 = 2; }
+        else if (k === 1) { v1 = v; w1 = 2; }
+        else if (k === 2) { v2 = v; w2 = 2; }
+        else { v3 = v; w3 = 2; }
+      } else {
+        r = r * 100 + v;
+        if (r >= 1e12) r %= 97;
+      }
     } else {
-      if (t === 1) rs = rs * 10 + v; else rs = rs * 100 + v;
-      if (rs >= 1e7) rs %= 97;
+      bad = 1; // punctuation, a letter outside A-Z, anything else
     }
+    len++;
+    if (len > 34) bad = 1;
+    if (bad && k >= 1) break; // country code known, answer is settled
   }
-  const ccOK = c0 >= 65 && c0 <= 90 && c1 >= 65 && c1 <= 90;
-  let ok = bad === 0 && n >= 15 && n <= 34 && ccOK && c2 >= 48 && c2 <= 57 && c3 >= 48 && c3 <= 57;
-  if (ok) ok = ((rs * POW10[df] + rf) % 97) === 1;
-  ensure(11);
-  if (ccOK) { out[op++] = c0; out[op++] = c1; }
-  else { out[op++] = 88; out[op++] = 88; }
-  out[op++] = 32;
-  if (ok) { out[op++] = 86; out[op++] = 65; out[op++] = 76; out[op++] = 73; out[op++] = 68; }
-  else { out[op++] = 73; out[op++] = 78; out[op++] = 86; out[op++] = 65; out[op++] = 76; out[op++] = 73; out[op++] = 68; }
-  out[op++] = 10;
-  i = j + 1;
+
+  if (len < 15 || len > 34) bad = 1;
+
+  if (!bad) {
+    // The first four characters move to the end: apply their saved values.
+    r = w0 === 2 ? r * 100 + v0 : r * 10 + v0;
+    if (r >= 1e12) r %= 97;
+    r = w1 === 2 ? r * 100 + v1 : r * 10 + v1;
+    if (r >= 1e12) r %= 97;
+    r = w2 === 2 ? r * 100 + v2 : r * 10 + v2;
+    if (r >= 1e12) r %= 97;
+    r = w3 === 2 ? r * 100 + v3 : r * 10 + v3;
+    r %= 97;
+    if (r !== 1) bad = 1;
+  }
+
+  if (!bad) {
+    out[o++] = c0;
+    out[o++] = c1;
+    out[o++] = 32; // space
+    out[o++] = 86; // V
+    out[o++] = 65; // A
+    out[o++] = 76; // L
+    out[o++] = 73; // I
+    out[o++] = 68; // D
+    out[o++] = 10; // LF
+  } else {
+    if (c0 >= 65 && c0 <= 90 && c1 >= 65 && c1 <= 90) {
+      out[o++] = c0;
+      out[o++] = c1;
+    } else {
+      out[o++] = 88; // X
+      out[o++] = 88; // X
+    }
+    out[o++] = 32; // space
+    out[o++] = 73; // I
+    out[o++] = 78; // N
+    out[o++] = 86; // V
+    out[o++] = 65; // A
+    out[o++] = 76; // L
+    out[o++] = 73; // I
+    out[o++] = 68; // D
+    out[o++] = 10; // LF
+  }
+
+  i = e + 1;
 }
-writeFileSync(outF, out.subarray(0, op));
+
+mkdirSync(outDir, { recursive: true });
+writeFileSync(outDir + "/" + outName, out.subarray(0, o));
